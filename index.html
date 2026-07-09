@@ -1,0 +1,614 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Hunter-Killer Drone Attack Chain Visualizer</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0e14;color:#c0c8d8;font-family:'Courier New',monospace;overflow:hidden;height:100vh;display:flex;flex-direction:column}
+#header{display:flex;align-items:center;justify-content:space-between;padding:8px 16px;background:linear-gradient(180deg,#141a24,#0a0e14);border-bottom:1px solid #1a2a3a;min-height:44px;flex-shrink:0}
+#header h1{font-size:14px;color:#4aff4a;letter-spacing:2px;text-shadow:0 0 10px #0a4}
+#hud{font-size:11px;color:#5a8a5a;display:flex;gap:16px}
+#hud span{display:flex;align-items:center;gap:4px}
+.dot{width:6px;height:6px;border-radius:50%;display:inline-block}
+.dot-green{background:#0a4;box-shadow:0 0 6px #0a4}
+.dot-red{background:#e33;box-shadow:0 0 6px #e33}
+.dot-amber{background:#fa3;box-shadow:0 0 6px #fa3}
+#modes{display:flex;gap:4px;padding:6px 16px;background:#0a0e14;border-bottom:1px solid #1a2a3a;flex-shrink:0;overflow-x:auto}
+.mbtn{background:#141a24;border:1px solid #2a3a4a;color:#5a8a5a;padding:6px 12px;font-size:11px;font-family:inherit;cursor:pointer;border-radius:4px;transition:all .2s;white-space:nowrap}
+.mbtn:hover{border-color:#4aff4a;color:#4aff4a}
+.mbtn.active{background:#0a2a0a;border-color:#4aff4a;color:#4aff4a;box-shadow:0 0 8px #0a43}
+#main{flex:1;position:relative;overflow:hidden}
+canvas{position:absolute;top:0;left:0;width:100%;height:100%}
+#log{position:absolute;bottom:0;left:0;right:0;height:80px;background:linear-gradient(0deg,rgba(10,14,20,.95),rgba(10,14,20,.7));padding:4px 16px;overflow-y:auto;font-size:10px;border-top:1px solid #1a2a3a;flex-shrink:0}
+#log div{margin:2px 0;opacity:.7}
+#stats{position:absolute;top:8px;right:8px;background:rgba(10,14,20,.85);border:1px solid #1a2a3a;padding:8px 12px;font-size:10px;border-radius:4px;pointer-events:none}
+#stats div{margin:2px 0}
+#swipe-hint{text-align:center;padding:4px;font-size:10px;color:#3a5a3a;flex-shrink:0}
+</style>
+</head>
+<body>
+<div id="header">
+<h1>⟐ HUNTER-KILLER DRONE ATTACK CHAIN</h1>
+<div id="hud"><span><i class="dot dot-green"></i> FRIENDLY: <b id="frCount">0</b></span><span><i class="dot dot-red"></i> HOSTILE: <b id="hoCount">0</b></span><span><i class="dot dot-amber"></i> WAVE: <b id="waveNum">1</b></span></div>
+</div>
+<div id="modes">
+<button class="mbtn active" data-mode="0">◉ RADAR SWEEP</button>
+<button class="mbtn" data-mode="1">⛓ ATTACK CHAIN</button>
+<button class="mbtn" data-mode="2">🕸 FLEET NETWORK</button>
+<button class="mbtn" data-mode="3">⚖ PLATFORM COMPARE</button>
+</div>
+<div id="swipe-hint">← SWIPE / CLICK MODE TABS TO SWITCH →</div>
+<div id="main"><canvas id="c"></canvas><div id="stats"></div><div id="log"></div></div>
+
+<script>
+// ─── SEEDED PRNG ─────────────────────────────────────────────
+function seededRandom(s){let h=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);h=((h<<5)-h)+c|h}return function(){h=(h*16807+0)%2147483647;return h/2147483647}}
+const rand=seededRandom('HK-Drone-154');
+function rRange(a,b){return a+rand()*(b-a)}
+function rInt(a,b){return Math.floor(rRange(a,b))}
+function rPick(a){return a[Math.floor(rand()*a.length)]}
+
+// ─── GLOBALS ─────────────────────────────────────────────────
+let W,H,dpr;const canvas=document.getElementById('c');const ctx=canvas.getContext('2d');
+let mode=0;let sweepAngle=0;let time=0;let wave=1;
+let particles=[];let logEntries=[];let touchX=0;
+const SWEEP_SPEED=0.008;
+const SIGNALS=[];
+const ATTACK_PHASES=[
+  {name:'INFILTRATION',color:'#3af',icon:'◇'},
+  {name:'DETECTION',color:'#fa3',icon:'○'},
+  {name:'STRIKE',color:'#f35',icon:'△'},
+  {name:'ASSESSMENT',color:'#4f4',icon:'□'}
+];
+
+// ─── GENERATE SIGNALS ────────────────────────────────────────
+const SIGNAL_TYPES=['RFID','NFC','BLE','WiFi','IR','LIDAR','THERMAL','SATCOM'];
+for(let i=0;i<12;i++){
+  const a=((i*137.508+45)%360)*Math.PI/180;
+  const r=.25+(i*17%70)/100*.5;
+  const type=SIGNAL_TYPES[i%SIGNAL_TYPES.length];
+  const friendly=i<8;
+  SIGNALS.push({angle:a,dist:r,type,friendly,bright:0,name:type+'-'+String(i+1).padStart(2,'0')});
+}
+
+// ─── ATTACK CHAIN PARTICLES ──────────────────────────────────
+class Particle{
+  constructor(x,y,vx,vy,color,life,size){
+    this.x=x;this.y=y;this.vx=vx;this.vy=vy;
+    this.color=color;this.life=life;this.maxLife=life;this.size=size||3;
+    this.trail=[];
+  }
+  update(){
+    this.trail.push({x:this.x,y:this.y});if(this.trail.length>8)this.trail.shift();
+    this.x+=this.vx;this.y+=this.vy;
+    this.life-=1;
+    this.vx*=.99;this.vy*=.99;
+  }
+  draw(ctx){
+    const alpha=this.life/this.maxLife;
+    for(let i=0;i<this.trail.length;i++){
+      const t=this.trail[i];
+      const a=i/this.trail.length*alpha*.4;
+      ctx.fillStyle=this.color.replace(')',','+a+')').replace('rgb','rgba');
+      ctx.beginPath();ctx.arc(t.x,t.y,this.size*(i/this.trail.length)*.6,0,Math.PI*2);ctx.fill();
+    }
+    ctx.globalAlpha=alpha;
+    ctx.fillStyle=this.color;
+    ctx.shadowColor=this.color;ctx.shadowBlur=8;
+    ctx.beginPath();ctx.arc(this.x,this.y,this.size,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;ctx.globalAlpha=1;
+  }
+  dead(){return this.life<=0}
+}
+
+function emitParticles(x,y,count,color,spread){
+  for(let i=0;i<count;i++){
+    const a=rand()*Math.PI*2;
+    const spd=rRange(0.5,spread);
+    particles.push(new Particle(x,y,Math.cos(a)*spd,Math.sin(a)*spd,color,30+rInt(10,30),rRange(1,3)));
+  }
+}
+
+// ─── RESIZE ──────────────────────────────────────────────────
+function resize(){
+  dpr=window.devicePixelRatio||1;
+  const r=document.getElementById('main').getBoundingClientRect();
+  W=r.width;H=r.height;
+  canvas.width=W*dpr;canvas.height=H*dpr;
+  canvas.style.width=W+'px';canvas.style.height=H+'px';
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+window.addEventListener('resize',resize);
+resize();
+
+// ─── RADAR SWEEP MODE ────────────────────────────────────────
+function drawRadar(){
+  const cx=W/2,cy=H/2;
+  const R=Math.min(W,H)*.38;
+
+  // Background
+  ctx.fillStyle='#0a0e14';ctx.fillRect(0,0,W,H);
+
+  // Grid rings
+  ctx.strokeStyle='#1a2a3a';ctx.lineWidth=1;
+  for(let i=1;i<=4;i++){
+    ctx.beginPath();ctx.arc(cx,cy,R*i/4,0,Math.PI*2);ctx.stroke();
+  }
+  // Cross lines
+  for(let i=0;i<8;i++){
+    const a=i*Math.PI/4;
+    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(cx+Math.cos(a)*R,cy+Math.sin(a)*R);ctx.stroke();
+  }
+
+  // Sweep wedge trail
+  ctx.save();ctx.translate(cx,cy);
+  const trailLen=60;
+  for(let i=0;i<trailLen;i++){
+    const a=sweepAngle-i*0.012;
+    const alpha=(1-i/trailLen)*.08;
+    ctx.fillStyle=`rgba(0,255,100,${alpha})`;
+    ctx.beginPath();ctx.moveTo(0,0);ctx.arc(0,0,R,a,a+0.012,0);ctx.closePath();ctx.fill();
+  }
+  // Sweep line
+  ctx.strokeStyle='rgba(74,255,74,.6)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(0,0);ctx.lineTo(Math.cos(sweepAngle)*R,Math.sin(sweepAngle)*R);ctx.stroke();
+  ctx.restore();
+
+  // Signal blips
+  SIGNALS.forEach(sig=>{
+    const sx=cx+Math.cos(sig.angle)*sig.dist*R;
+    const sy=cy+Math.sin(sig.angle)*sig.dist*R;
+    const dx=Math.cos(sweepAngle)-Math.cos(sig.angle);
+    const dy=Math.sin(sweepAngle)-Math.sin(sig.angle);
+    let diff=Math.sqrt(dx*dx+dy*dy);
+    if(diff>Math.PI)diff=Math.PI*2-diff;
+    if(diff<.15)sig.bright=Math.max(sig.bright,(1-diff/.15));
+    else sig.bright*=.95;
+
+    const r2=rRange(3,5);
+    const alpha=sig.bright;
+    const col=sig.friendly?'0,170,50':'230,60,60';
+
+    if(alpha>.02){
+      ctx.globalAlpha=alpha;
+      ctx.fillStyle=col;ctx.shadowColor=col;ctx.shadowBlur=12;
+      ctx.beginPath();ctx.arc(sx,sy,r2*alpha,0,Math.PI*2);ctx.fill();
+      // Ring
+      ctx.strokeStyle=col;ctx.lineWidth=1;
+      ctx.beginPath();ctx.arc(sx,sy,r2*3*alpha,0,Math.PI*2);ctx.stroke();
+      // Label
+      ctx.fillStyle=`rgba(${col},${alpha})`;
+      ctx.font='9px Courier New';
+      ctx.fillText(sig.type,sx+r2+4,sy-2);
+      ctx.shadowBlur=0;
+      ctx.globalAlpha=1;
+    }
+  });
+
+  // Range markers
+  ctx.fillStyle='rgba(90,138,90,.4)';ctx.font='10px Courier New';
+  ctx.fillText(`${Math.round(R/4)}km`,cx+R/4-8,cy+12);
+
+  // Center dot
+  ctx.fillStyle='#4aff4a';ctx.beginPath();ctx.arc(cx,cy,3,0,Math.PI*2);ctx.fill();
+
+  // Deploy markers
+  const deployPositions=[
+    {a:-.8,d:.6},{a:.3,d:.7},{a:2.1,d:.4},{a:4.5,d:.55},{a:5.2,d:.3}
+  ];
+  deployPositions.forEach(dp=>{
+    const px=cx+Math.cos(dp.a)*dp.d*R;
+    const py=cy+Math.sin(dp.a)*dp.d*R;
+    ctx.fillStyle='rgba(74,255,255,.5)';ctx.beginPath();ctx.arc(px,py,4,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='rgba(74,255,255,.3)';ctx.beginPath();ctx.arc(px,py,8,0,Math.PI*2);ctx.fill();
+  });
+
+  // Radar border
+  ctx.strokeStyle='#2a4a2a';ctx.lineWidth=2;
+  ctx.beginPath();ctx.arc(cx,cy,R,0,Math.PI*2);ctx.stroke();
+
+  // Scanline overlay
+  for(let y=0;y<H;y+=4){
+    ctx.fillStyle='rgba(0,0,0,.03)';ctx.fillRect(0,y,W,1);
+  }
+}
+
+// ─── ATTACK CHAIN MODE ───────────────────────────────────────
+let chainProgress=0;
+function drawAttackChain(){
+  ctx.fillStyle='#0a0e14';ctx.fillRect(0,0,W,H);
+
+  const ph=ATTACK_PHASES;
+  const n=ph.length;
+  const pad=40;
+  const nodeW=Math.min(120,(W-pad*2)/n-20);
+  const nodeH=60;
+  const y=H/2-40;
+
+  // Draw phase nodes
+  ph.forEach((p,i)=>{
+    const nx=pad+i*(nodeW+20);
+    const alpha=chainProgress>n?1:0.4;
+    const active=i===Math.floor(chainProgress)%n;
+
+    // Glow
+    if(active){
+      const grd=ctx.createRadialGradient(nx+nodeW/2,y+nodeH/2,0,nx+nodeW/2,y+nodeH/2,nodeW);
+      grd.addColorStop(0,p.color+'40');grd.addColorStop(1,'transparent');
+      ctx.fillStyle=grd;ctx.fillRect(nx-20,y-20,nodeW+40,nodeH+40);
+    }
+
+    // Node rect
+    ctx.strokeStyle=p.color+(active?'ff':'40');ctx.lineWidth=1;
+    ctx.fillStyle=active?p.color+'15':'#0a0e14';
+    ctx.fillRect(nx,y,nodeW,nodeH);
+    ctx.strokeRect(nx,y,nodeW,nodeH);
+
+    // Icon
+    ctx.fillStyle=p.color;ctx.font='16px Courier New';
+    ctx.fillText(p.icon,nx+8,y+32);
+
+    // Label
+    ctx.fillStyle=p.color+(active?'e0':'50');ctx.font='11px Courier New';
+    ctx.fillText(p.name,nx+30,y+36);
+
+    // Status dot
+    ctx.fillStyle=i<chainProgress?(active?'#4f4':'#3a5'):'#3a5';
+    ctx.beginPath();ctx.arc(nx+nodeW-10,y+12,4,0,Math.PI*2);ctx.fill();
+  });
+
+  // Connection lines
+  ctx.setLineDash([4,4]);ctx.strokeStyle='#2a3a4a';ctx.lineWidth=1;
+  for(let i=0;i<n-1;i++){
+    const x1=pad+i*(nodeW+20)+nodeW;
+    const x2=pad+(i+1)*(nodeW+20);
+    const my=y+nodeH/2;
+    ctx.beginPath();ctx.moveTo(x1,my);ctx.lineTo(x2,my);ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // Flow particles
+  for(let i=0;i<n-1;i++){
+    if(i<chainProgress||i===Math.floor(chainProgress)%n-1){
+      const x1=pad+i*(nodeW+20)+nodeW+5;
+      const x2=pad+(i+1)*(nodeW+20)-5;
+      const my=y+nodeH/2;
+      const px=x1+((time*2+i*17)%30);
+      if(px>=x1&&px<=x2){
+        ctx.fillStyle=ph[i].color;ctx.shadowColor=ph[i].color;ctx.shadowBlur=8;
+        ctx.fillRect(px,my-3,8,6);ctx.shadowBlur=0;
+      }
+    }
+  }
+
+  // Slider
+  const slY=H-20;
+  const slX=40,slW=W-80;
+  ctx.fillStyle='#1a2a3a';ctx.fillRect(slX,slY,slW,3);
+  ctx.fillStyle='#4aff4a';ctx.fillRect(slX,slY,slW*chainProgress,3);
+  for(let i=0;i<n;i++){
+    const mx=slX+i*(slW/(n-1));
+    ctx.fillStyle='#3a5a3a';ctx.fillRect(mx,slY-4,1,11);
+  }
+  // Thumb
+  ctx.fillStyle='#4aff4a';ctx.beginPath();
+  ctx.arc(slX+slW*chainProgress,slY,6,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='rgba(74,255,74,.3)';ctx.beginPath();
+  ctx.arc(slX+slW*chainProgress,slY,10,0,Math.PI*2);ctx.fill();
+
+  // Stats
+  ctx.fillStyle='#5a8a5a';ctx.font='10px Courier New';
+  ctx.fillText('WAVE '+wave+' | PROGRESS: '+(Math.floor(chainProgress/n*100))+'%',16,20);
+}
+
+// ─── FLEET NETWORK MODE ──────────────────────────────────────
+const fleetNodes=[];
+const fleetEdges=[];
+(function initFleet(){
+  const categories=[
+    {name:'REAPER',color:'#3af',count:3},
+    {name:'SWITCHBLADE',color:'#fa3',count:2},
+    {name:'LOITERING',color:'#f35',count:2},
+    {name:'QUADCOPTER',color:'#4f4',count:3},
+    {name:'SUPPORT',color:'#a3f',count:2}
+  ];
+  let id=0;
+  const cx2=W/2,cy2=H/2;
+  categories.forEach((cat,ci)=>{
+    const a=(ci/categories.length)*Math.PI*2-Math.PI/2;
+    const ringR=Math.min(W,H)*.2;
+    const cx3=cx2+Math.cos(a)*ringR;
+    const cy3=cy2+Math.sin(a)*ringR;
+    for(let j=0;j<cat.count;j++){
+      const na=a+(rand()-.5)*.5;
+      const nr=ringR+rand()*40-20;
+      const x=cx2+Math.cos(na)*nr;
+      const y=cy2+Math.sin(na)*nr;
+      fleetNodes.push({id:id,label:cat.name+'-'+(j+1),x,y,vx:0,vy:0,
+        radius:8+rand()*6,color:cat.color,cat:cat.name,
+        hp:50+rInt(20,50),speed:rRange(0.2,0.8)});
+      fleetEdges.push({source:0,target:id});
+      id++;
+    }
+  });
+  // Central command node
+  fleetNodes[0]={id:0,label:'HQ-CMD',x:W/2,y:H/2,vx:0,vy:0,
+    radius:16,color:'#fff',cat:'HQ',hp:100,speed:0};
+  // Add some inter-cat edges
+  for(let i=1;i<fleetNodes.length;i++){
+    if(rand()<.3)fleetEdges.push({source:i,target:rInt(1,fleetNodes.length-1)+1});
+  }
+})();
+
+let fCamX=0,fCamY=0,fScale=1;
+
+function drawFleetNetwork(){
+  ctx.fillStyle='#0a0e14';ctx.fillRect(0,0,W,H);
+  ctx.save();
+  ctx.translate(W/2+fCamX,H/2+fCamY);
+  ctx.scale(fScale,fScale);
+
+  // Grid
+  ctx.strokeStyle='#0f1f0f';ctx.lineWidth=.5;
+  for(let x=-500;x<500;x+=50){ctx.beginPath();ctx.moveTo(x,-500);ctx.lineTo(x,500);ctx.stroke();}
+  for(let y=-500;y<500;y+=50){ctx.beginPath();ctx.moveTo(-500,y);ctx.lineTo(500,y);ctx.stroke();}
+
+  // Edges
+  ctx.strokeStyle='#1a2a3a';ctx.lineWidth=1;
+  fleetEdges.forEach(e=>{
+    const src=fleetNodes[e.source];const tgt=fleetNodes[e.target];
+    if(!src||!tgt)return;
+    ctx.beginPath();ctx.moveTo(src.x,src.y);ctx.lineTo(tgt.x,tgt.y);ctx.stroke();
+  });
+
+  // Floating nodes
+  fleetNodes.forEach((n,i)=>{
+    if(i===0)return;
+    // Drift
+    n.x+=Math.sin(time*.01+i)*n.speed*.3;
+    n.y+=Math.cos(time*.01+i)*n.speed*.2;
+    // Clamp
+    const lim=300;n.x=Math.max(-lim,Math.min(lim,n.x));n.y=Math.max(-lim,Math.min(lim,n.y));
+
+    // Glow
+    const grd=ctx.createRadialGradient(n.x,n.y,0,n.x,n.y,n.radius*3);
+    grd.addColorStop(0,n.color+'20');grd.addColorStop(1,'transparent');
+    ctx.fillStyle=grd;ctx.fillRect(n.x-n.radius*4,n.y-n.radius*4,n.radius*8,n.radius*8);
+
+    // Body
+    ctx.fillStyle=n.color;ctx.shadowColor=n.color;ctx.shadowBlur=8;
+    ctx.beginPath();ctx.arc(n.x,n.y,n.radius,0,Math.PI*2);ctx.fill();
+    ctx.shadowBlur=0;
+
+    // HP bar
+    const bw=n.radius*2;
+    ctx.fillStyle='#1a2a3a';ctx.fillRect(n.x-bw/2,n.y-n.radius-8,bw,3);
+    ctx.fillStyle=n.hp>30?'#0a4':'#e33';ctx.fillRect(n.x-bw/2,n.y-n.radius-8,bw*n.hp/100,3);
+
+    // Label
+    ctx.fillStyle=n.color;ctx.font='9px Courier New';ctx.textAlign='center';
+    ctx.fillText(n.label,n.x,n.y+n.radius+12);
+  });
+
+  // HQ
+  const hq=fleetNodes[0];
+  ctx.fillStyle='#fff';ctx.shadowColor='#fff';ctx.shadowBlur=12;
+  ctx.beginPath();ctx.arc(hq.x,hq.y,hq.radius,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#0a0e14';ctx.font='bold 10px Courier New';ctx.textAlign='center';
+  ctx.fillText('HQ',hq.x,hq.y+3);
+  ctx.shadowBlur=0;ctx.textAlign='left';
+
+  // Deploy pulse lines from HQ
+  for(let i=1;i<Math.min(6,fleetNodes.length);i++){
+    const n=fleetNodes[i];
+    const pulse=Math.sin(time*.05+i)*.5+.5;
+    ctx.strokeStyle=n.color+Math.round(pulse*30).toString(16).padStart(2,'0');
+    ctx.lineWidth=1;ctx.setLineDash([2,6]);
+    ctx.beginPath();ctx.moveTo(hq.x,hq.y);ctx.lineTo(n.x,n.y);ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  ctx.restore();
+
+  // Legend
+  ctx.fillStyle='#3a5a3a';ctx.font='10px Courier New';
+  ctx.fillText('NODES: '+fleetNodes.length+' | EDGES: '+fleetEdges.length,12,H-80);
+  ctx.fillText('SCROLL ZOOM | DRAG PAN',12,H-66);
+  ctx.fillText('FLEET: '+(fleetNodes.length-1)+' DRONES',12,H-50);
+}
+
+// ─── PLATFORM COMPARE MODE ───────────────────────────────────
+const platforms=[
+  {name:'MQ-9 REAPER',cost:'$6M',range:'5,185km',speed:'230km/h',ceiling:'15,240m',payload:'1,700kg',type:'MALE',
+    metrics:{speed:60,range:90,endurance:85,stealth:30,payload:70,cost:40}},
+  {name:'BL-713 SW',cost:'$500K',range:'300km',speed:'420km/h',ceiling:'5,000m',payload:'45kg',type:'SUICIDE',
+    metrics:{speed:85,range:30,endurance:20,stealth:70,payload:15,cost:90}},
+  {name:'QUAD-KM',cost:'$50K',range:'50km',speed:'120km/h',ceiling:'1,200m',payload:'3kg',type:'LITELIFT',
+    metrics:{speed:30,range:15,endurance:25,stealth:50,payload:10,cost:100}},
+];
+const metricLabels=['SPEED','RANGE','ENDURANCE','STEALTH','PAYLOAD','COST-EFF'];
+const metricColors=['#3af','#fa3','#4f4','#f35','#a3f','#ff4'];
+
+function drawPlatformCompare(){
+  ctx.fillStyle='#0a0e14';ctx.fillRect(0,0,W,H);
+
+  const pad=20;
+  const colW=(W-pad*4)/platforms.length;
+  const startY=30;
+
+  // Headers
+  platforms.forEach((p,i)=>{
+    const x=pad+i*(colW+20)+colW/2;
+    const y=startY+60;
+
+    // Platform card background
+    const grd=ctx.createLinearGradient(x-colW/2,y-30,x-colW/2,y+30);
+    grd.addColorStop(0,p.type==='MALE'?'#1a2a4a':'#2a1a1a');
+    grd.addColorStop(1,'#0a0e14');
+    ctx.fillStyle=grd;ctx.fillRect(x-colW/2,y-30,colW,60);
+    ctx.strokeStyle=p.metrics.speed>60?'#3af':'#f35';ctx.lineWidth=1;
+    ctx.strokeRect(x-colW/2,y-30,colW,60);
+
+    // Type badge
+    ctx.fillStyle=p.type==='MALE'?'#3af':p.type==='SUICIDE'?'#fa3':'#4f4';
+    ctx.font='bold 10px Courier New';ctx.textAlign='center';
+    ctx.fillText(p.type,x,y-8);
+    ctx.fillText(p.name,x,y+8);
+    ctx.fillStyle='#5a8a5a';ctx.font='10px Courier New';
+    ctx.fillText(p.cost,x,y+22);
+    ctx.textAlign='left';
+
+    // Animated particles flowing down the card
+    for(let j=0;j<3;j++){
+      const py2=y+10+((time*3+j*20+i*30)%60);
+      const px2=x-10+rand()*20;
+      ctx.fillStyle=p.color||'#3af';ctx.globalAlpha=.3;
+      ctx.fillRect(px2,py2,2,2);ctx.globalAlpha=1;
+    }
+
+    // Metrics
+    const mH=4;const mGap=8;
+    metricLabels.forEach((m,mi)=>{
+      const my2=y+80+mi*(mH+mGap);
+      const val=p.metrics[m.toLowerCase().replace('-','')];
+      ctx.fillStyle='#2a3a4a';ctx.fillRect(x-colW/2,my2,colW,mH);
+      ctx.fillStyle=metricColors[mi];ctx.fillRect(x-colW/2,my2,colW*val/100,mH);
+      ctx.fillStyle='#3a5a3a';ctx.font='8px Courier New';
+      ctx.fillText(m,x-colW/2,my2-3);
+    });
+  });
+
+  // Comparison summary at bottom
+  const sumY=H-60;
+  ctx.fillStyle='#1a2a3a';ctx.fillRect(0,sumY-20,W,40);
+  ctx.strokeStyle='#2a4a2a';ctx.strokeRect(0,sumY-20,W,40);
+
+  ctx.fillStyle='#4aff4a';ctx.font='11px Courier New';ctx.textAlign='center';
+  ctx.fillText('COST-TO-EFFECT RATIO  |  Reaper: $6M | SW: $500K | Quad-KM: $50K',W/2,sumY);
+  ctx.fillStyle='#5a8a5a';ctx.font='10px Courier New';
+  ctx.fillText('Hunter-Killer paradigm: swarm of $50K quadcopters can saturate a $6M Reaper defense',W/2,sumY+16);
+  ctx.textAlign='left';
+
+  // Scanline overlay
+  for(let y=0;y<H;y+=4){ctx.fillStyle='rgba(0,0,0,.02)';ctx.fillRect(0,y,W,1);}
+}
+
+// ─── MODE RENDERING DISPATCHER ───────────────────────────────
+function draw(){
+  switch(mode){
+    case 0:drawRadar();break;
+    case 1:drawAttackChain();break;
+    case 2:drawFleetNetwork();break;
+    case 3:drawPlatformCompare();break;
+  }
+}
+
+// ─── ANIMATION LOOP ──────────────────────────────────────────
+function loop(){
+  time+=.016;
+  // Sweep angle
+  sweepAngle+=SWEEP_SPEED;
+  if(sweepAngle>Math.PI*2)sweepAngle-=Math.PI*2;
+  // Attack chain progress (slowly cycle)
+  chainProgress+=.003*wave;
+  // Update particles
+  particles=particles.filter(p=>!p.dead());
+  particles.forEach(p=>{p.update();p.draw(ctx);});
+  // Ambient particles in radar mode
+  if(mode===0&&rand()<.1){
+    const a=rand()*Math.PI*2;const r2=rand()*Math.min(W,H)*.38;
+    emitParticles(W/2+Math.cos(a)*r2,H/2+Math.sin(a)*r2,1,'rgb(74,255,74)',.5);
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ─── EVENT HANDLERS ──────────────────────────────────────────
+document.querySelectorAll('.mbtn').forEach(btn=>{
+  btn.addEventListener('click',()=>{
+    document.querySelectorAll('.mbtn').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    mode=parseInt(btn.dataset.mode);
+    addLog('MODE SWITCH: '+['RADAR SWEEP','ATTACK CHAIN','FLEET NETWORK','PLATFORM COMPARE'][mode]);
+  });
+});
+
+// Touch swipe
+let lastTouchX=0;
+canvas.addEventListener('touchstart',e=>{lastTouchX=e.touches[0].clientX;},{passive:true});
+canvas.addEventListener('touchend',e=>{
+  const dx=e.changedTouches[0].clientX-lastTouchX;
+  if(Math.abs(dx)>50){
+    if(dx>0)mode=Math.max(0,mode-1);else mode=Math.min(3,mode+1);
+    document.querySelectorAll('.mbtn').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.mbtn')[mode].classList.add('active');
+    addLog('SWIPE → MODE '+mode);
+  }
+},{passive:true});
+
+// Mouse swipe
+let mouseDown=false,mouseX=0;
+canvas.addEventListener('mousedown',e=>{mouseDown=true;mouseX=e.clientX;});
+canvas.addEventListener('mouseup',e=>{
+  if(!mouseDown)return;mouseDown=false;
+  const dx=e.clientX-mouseX;
+  if(Math.abs(dx)>50){
+    if(dx>0)mode=Math.max(0,mode-1);else mode=Math.min(3,mode+1);
+    document.querySelectorAll('.mbtn').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.mbtn')[mode].classList.add('active');
+    addLog('SWIPE → MODE '+mode);
+  }
+});
+
+// Fleet network pan/zoom
+let isPanning=false,panX=0,panY=0;
+canvas.addEventListener('mousedown',e=>{
+  if(mode===2){isPanning=true;panX=e.clientX;panY=e.clientY;}
+});
+window.addEventListener('mousemove',e=>{
+  if(mode===2&&isPanning){fCamX+=e.clientX-panX;fCamY+=e.clientY-panY;panX=e.clientX;panY=e.clientY;}
+});
+window.addEventListener('mouseup',()=>{if(mode===2)isPanning=false;});
+canvas.addEventListener('wheel',e=>{
+  if(mode!==2)return;e.preventDefault();
+  fScale*=e.deltaY>0?.9:1.1;fScale=Math.max(.3,Math.min(3,fScale));
+},{passive:false});
+
+// ─── LOG ─────────────────────────────────────────────────────
+const logEl=document.getElementById('log');
+function addLog(msg){
+  const t=new Date().toLocaleTimeString('en-US',{hour12:false});
+  logEl.innerHTML=`<div>[${t}] ${msg}</div>`+logEl.innerHTML;
+  if(logEl.children.length>50)logEl.removeChild(logEl.lastChild);
+}
+
+// ─── HUD UPDATES ─────────────────────────────────────────────
+function updateHUD(){
+  const friendly=SIGNALS.filter(s=>s.friendly).length;
+  const hostile=SIGNALS.filter(s=>!s.friendly).length;
+  document.getElementById('frCount').textContent=friendly;
+  document.getElementById('hoCount').textContent=hostile;
+  document.getElementById('waveNum').textContent=wave;
+}
+updateHUD();
+
+// Auto-wave increment
+setInterval(()=>{
+  wave++;updateHUD();
+  addLog('WAVE '+wave+' INCOMING | HOSTILE DETECTED');
+  emitParticles(W/2,H/2,15,'rgb(230,60,60)',3);
+},8000);
+
+// ─── INIT ────────────────────────────────────────────────────
+addLog('SYSTEM INIT: Hunter-Killer Drone Attack Chain Visualizer');
+addLog('RADAR: 12 signals tracked (8 friendly, 4 hostile)');
+addLog('FLEET: '+(fleetNodes.length-1)+' drones deployed');
+addLog('PLATFORMS: MQ-9 Reaper, BL-713 Switchblade, Quad-KM loaded');
+addLog('READY — select mode or swipe to begin');
+
+loop();
+</script>
+</body>
+</html>
